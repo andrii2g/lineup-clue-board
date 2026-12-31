@@ -1,10 +1,11 @@
 """Scalable Tkinter board. Positions are in a 1000 × 742 design space."""
 
 import tkinter as tk
+from time import monotonic
 from tkinter import font
 
 from game import Game
-from puzzle import CLUES, START
+from puzzle import CLUES, START, Clue
 from tiles import INK, draw_tile
 
 WIDTH, HEIGHT = 1000, 742
@@ -28,6 +29,7 @@ class Board(tk.Canvas):
         self.game = Game()
         self.targets = {}
         self.hover = None
+        self._animation = None
         families = set(font.families(parent))
         default = font.nametofont("TkDefaultFont").actual("family")
         self.body = "Segoe UI" if "Segoe UI" in families else default
@@ -79,6 +81,10 @@ class Board(tk.Canvas):
         draw_tile(self, name, *self._at(x, y), size * self.s, tags=tags)
 
     def redraw(self):
+        # Resizing or taking another action ends a tween at its final order.
+        if self._animation is not None:
+            self.after_cancel(self._animation)
+            self._animation = None
         self.delete("all")
         self.targets.clear()
         self._header()
@@ -134,16 +140,23 @@ class Board(tk.Canvas):
     def _card(self, index, name):
         x, y = LEFT + index * STRIDE, TOP
         mid = x + CARD_W / 2
-        self.targets[name] = (x, y, x+CARD_W, y+CARD_H)
         tags = ("card", name)
         selected = self.game.selected == index
-        edge = GREEN if selected else INK
+        related = isinstance(self.hover, Clue) and name in self.hover.tiles
+        if selected or related:
+            y -= 9
+        elif name == self.hover:
+            y -= 4
+        if not self.game.won:
+            self.targets[name] = (x, y, x+CARD_W, TOP+CARD_H)
+        edge = GREEN if selected else "#5063ae" if related else INK
         self._box(x, y+5, CARD_W, CARD_H, 20, edge, edge, tags=tags)
         self._box(x, y, CARD_W, CARD_H, 20, TINTS[name], edge,
-                  width=4 if selected else 2, tags=tags)
-        self._circle(x+22, y+22, 12, edge if selected else WHITE, tags=tags)
+                  width=4 if selected or related else 2, tags=tags)
+        number = (*tags, f"slot{index}")
+        self._circle(x+22, y+22, 12, edge if selected else WHITE, tags=number)
         self._text(x+22, y+22, str(index+1), 14, center=True,
-                   color=WHITE if selected else INK, bold=True, tags=tags)
+                   color=WHITE if selected else INK, bold=True, tags=number)
         self._art(name, mid, y+84, 103, tags=tags)
         self._text(mid, y+156, name, 22, center=True, bold=True, tags=tags)
 
@@ -163,6 +176,9 @@ class Board(tk.Canvas):
         self._line(LEFT, ROWS_Y, WIDTH-LEFT, ROWS_Y, color="#d7dad9", width=1.5)
         for i, (clue, passed) in enumerate(zip(CLUES, results)):
             y = ROWS_Y + (i + 0.5) * ROW_H
+            self.targets[clue] = (LEFT+6, y-27, WIDTH-LEFT-6, y+27)
+            if self.hover == clue:
+                self._box(57, y-22, 886, 44, 12, "#edf1ff")
             if i:
                 self._line(74, y-27, 926, y-27, color="#e3e4df", width=1)
             if passed:
@@ -183,9 +199,9 @@ class Board(tk.Canvas):
         return None
 
     def _set_hover(self, target):
-        if target != self.hover:
+        if target != self.hover and self._animation is None:
             self.hover = target
-            self.configure(cursor="hand2" if target else "")
+            self.configure(cursor="hand2" if isinstance(target, str) else "")
             self.redraw()
 
     def _motion(self, event):
@@ -204,14 +220,42 @@ class Board(tk.Canvas):
             self._act("Restart")
 
     def _act(self, target):
+        swap = None
         if target == "Undo":
-            self.game.undo()
+            swap = self.game.undo()
         elif target == "Restart":
             self.game.restart()
         elif target in START:
-            self.game.choose(self.game.order.index(target))
+            swap = self.game.choose(self.game.order.index(target))
         else:
             return
         self.hover = None
         self.configure(cursor="")
         self.redraw()
+        if swap:
+            self._animate_swap(*swap)
+
+    def _animate_swap(self, first, second):
+        """Slide the two cards on opposite arcs toward their new slots."""
+        back, front = self.game.order[first], self.game.order[second]
+        self.tag_raise(back)
+        self.tag_raise(front)
+        for slot in (first, second):
+            self.itemconfigure(f"slot{slot}", state="hidden")
+        distance = (first - second) * STRIDE * self.s
+        started = monotonic()
+
+        def frame(last_x=0, last_y=0):
+            t = (monotonic() - started) / 0.26
+            if t >= 1:
+                self._animation = None
+                self.redraw()
+                return
+            ease = t * t * (3 - 2 * t)
+            x = distance * (1 - ease)
+            y = -22 * self.s * 4 * t * (1 - t)
+            self.move(front, x - last_x, y - last_y)
+            self.move(back, last_x - x, last_y - y)
+            self._animation = self.after(15, frame, x, y)
+
+        frame()
