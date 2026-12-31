@@ -1,11 +1,12 @@
 """Scalable Tkinter board. Positions are in a 1000 × 742 design space."""
 
 import tkinter as tk
+from math import cos, sin
 from time import monotonic
 from tkinter import font
 
 from game import Game
-from puzzle import CLUES, START, Clue
+from puzzle import CLUES, START, Clue, analyze
 from tiles import INK, draw_tile
 
 WIDTH, HEIGHT = 1000, 742
@@ -30,6 +31,7 @@ class Board(tk.Canvas):
         self.targets = {}
         self.hover = None
         self._animation = None
+        self.counts = ()
         families = set(font.families(parent))
         default = font.nametofont("TkDefaultFont").actual("family")
         self.body = "Segoe UI" if "Segoe UI" in families else default
@@ -40,7 +42,6 @@ class Board(tk.Canvas):
         self.bind("<Leave>", lambda event: self._set_hover(None))
         self.bind("<Button-1>", self._click)
         parent.bind("<Key>", self._key)
-        parent.bind("<Control-z>", lambda event: self._act("Undo"))
 
     def _resize(self, event):
         self.s = min(event.width / WIDTH, event.height / HEIGHT)
@@ -104,7 +105,7 @@ class Board(tk.Canvas):
         self._art("Star", 78, 74, 30)
         self._text(119, 51, "Lineup Clue Board", 38, bold=True)
         if self.game.won:
-            message = "Perfect lineup! All five clues are satisfied."
+            message = "You found the only order that fits all five clues!"
         elif self.game.selected is not None:
             name = self.game.order[self.game.selected]
             message = f"{name} selected. Pick a second tile to swap."
@@ -131,10 +132,13 @@ class Board(tk.Canvas):
             self._line(cx-8, cy-4, cx+9, cy-4, cx+9, cy+7, cx+2, cy+7,
                        color=ink, smooth=True, width=2.5)
             self._line(cx-3, cy-9, cx-8, cy-4, cx-3, cy+1, color=ink, width=2.5)
-        else:
+        elif label == "Restart":
             self.create_arc(*self._at(cx-9, cy-9, cx+9, cy+9), start=165, extent=302,
                             style="arc", outline=ink, width=2.5*self.s)
             self._line(cx-9, cy-9, cx-9, cy-2, cx-2, cy-2, color=ink, width=2.5)
+        else:
+            self._text(x+w/2, cy, label, 17, center=True, bold=True)
+            return
         self._text(x+46, cy, label, 17, bold=True, color=ink)
 
     def _card(self, index, name):
@@ -160,19 +164,32 @@ class Board(tk.Canvas):
         self._art(name, mid, y+84, 103, tags=tags)
         self._text(mid, y+156, name, 22, center=True, bold=True, tags=tags)
 
-    def _clues(self):
-        results = self.game.results
-        self._box(LEFT, 359, 912, 345, 22, INK, INK)
-        self._box(LEFT, 355, 912, 345, 22, WHITE, INK)
+    def _clue_header(self, count):
+        if self.counts:
+            self._text(74, 379, "How the clues work", 23, bold=True)
+            self._text(74, 408, "Start with 6! = 720 possible orders. Apply each clue in turn.",
+                       17, color=MUTED)
+            self._button("Back to clues", 757, 369, 170)
+            return
+        if self.game.won:
+            self._art("Star", 94, 392, 42)
+            self._text(130, 392, "Perfect lineup!", 28, color=GREEN, bold=True)
+            self._button("How the clues work", 699, 369, 228)
+            return
         # Checklist icon
         for y in (382, 393, 404):
             self._line(74, y-1, 77, y+2, 82, y-4, color=GREEN, width=2.5)
             self._line(89, y, 101, y, width=2.5)
         self._text(116, 392, "Clues", 26, bold=True)
-        count = sum(results)
         for i in range(len(CLUES)):
             self._box(691+24*i, 387, 19, 10, 5, GREEN if i < count else "#e5e6e4")
         self._text(826, 392, f"{count} of {len(CLUES)} met", 18, bold=True)
+
+    def _clues(self):
+        results = self.game.results
+        self._box(LEFT, 359, 912, 345, 22, INK, INK)
+        self._box(LEFT, 355, 912, 345, 22, WHITE, INK)
+        self._clue_header(sum(results))
         self._line(LEFT, ROWS_Y, WIDTH-LEFT, ROWS_Y, color="#d7dad9", width=1.5)
         for i, (clue, passed) in enumerate(zip(CLUES, results)):
             y = ROWS_Y + (i + 0.5) * ROW_H
@@ -181,6 +198,16 @@ class Board(tk.Canvas):
                 self._box(57, y-22, 886, 44, 12, "#edf1ff")
             if i:
                 self._line(74, y-27, 926, y-27, color="#e3e4df", width=1)
+            if self.counts:
+                self._text(86, y, str(i+1), 18, bold=True, center=True)
+                self._text(116, y, clue.text, 19)
+                self._text(774, y, str(self.counts[i]), 18, center=True, color=MUTED)
+                self._line(809, y, 838, y, color=MUTED)
+                self._line(831, y-6, 838, y, 831, y+6, color=MUTED)
+                self._box(858, y-17, 68, 34, 12, "#d9f5e3")
+                self._text(892, y, str(self.counts[i+1]), 19, center=True,
+                           bold=True, color=GREEN)
+                continue
             if passed:
                 self._circle(86, y, 11, GREEN)
                 self._line(81, y, 85, y+4, 92, y-4, color=WHITE, width=2.5)
@@ -209,14 +236,29 @@ class Board(tk.Canvas):
 
     def _click(self, event):
         self.focus_set()
-        self._act(self._target(event))
+        target = self._target(event)
+        # During a swap the hitboxes already refer to the destination slots.
+        if self._animation is not None and target in START:
+            return
+        self._act(target)
 
     def _key(self, event):
-        if event.char and event.char in "123456":
+        key = event.keysym.lower()
+        # On Windows the key symbol depends on the keyboard language. The
+        # virtual key codes for the Latin shortcut keys stay the same.
+        if self.tk.call("tk", "windowingsystem") == "win32" and 65 <= event.keycode <= 90:
+            key = chr(event.keycode).lower()
+        if key == "backspace" or (key == "z" and event.state & 0x0004):
+            self._act("Undo")
+        elif event.char and event.char in "123456":
             self._act(self.game.order[int(event.char) - 1])
-        elif event.keysym == "Escape" and self.game.selected is not None:
+        elif key == "h" and self.game.won:
+            self._act("Back to clues" if self.counts else "How the clues work")
+        elif key == "escape" and self.counts:
+            self._act("Back to clues")
+        elif key == "escape" and self.game.selected is not None:
             self._act(self.game.order[self.game.selected])
-        elif event.keysym.lower() == "r":
+        elif key in ("r", "f2"):
             self._act("Restart")
 
     def _act(self, target):
@@ -225,10 +267,16 @@ class Board(tk.Canvas):
             swap = self.game.undo()
         elif target == "Restart":
             self.game.restart()
-        elif target in START:
+        elif target == "How the clues work" and self.game.won:
+            self.counts, _ = analyze()
+        elif target == "Back to clues":
+            self.counts = ()
+        elif target in START and not self.game.won:
             swap = self.game.choose(self.game.order.index(target))
         else:
             return
+        if not self.game.won:
+            self.counts = ()
         self.hover = None
         self.configure(cursor="")
         self.redraw()
@@ -250,6 +298,8 @@ class Board(tk.Canvas):
             if t >= 1:
                 self._animation = None
                 self.redraw()
+                if self.game.won:
+                    self._celebrate()
                 return
             ease = t * t * (3 - 2 * t)
             x = distance * (1 - ease)
@@ -257,5 +307,29 @@ class Board(tk.Canvas):
             self.move(front, x - last_x, y - last_y)
             self.move(back, last_x - x, last_y - y)
             self._animation = self.after(15, frame, x, y)
+
+        frame()
+
+    def _celebrate(self):
+        """Two short confetti bursts, leaving the solution visible."""
+        colors = ("#ff7362", "#20ac82", "#9268de", "#f3ac1c", "#5486e6")
+        started = monotonic()
+
+        def frame():
+            t = (monotonic() - started) / 0.95
+            self.delete("confetti")
+            if t >= 1:
+                self._animation = None
+                return
+            for side in (-1, 1):
+                for i in range(24):
+                    x = WIDTH/2 + side * (470 - t * (80 + 71 * (i % 7)))
+                    y = 353 - (340 + (i * 97) % 550) * t + 850 * t**2
+                    angle = i + 12 * t
+                    dx, dy = 5 * cos(angle), 5 * sin(angle)
+                    self.create_line(*self._at(x-dx, y-dy, x+dx, y+dy),
+                                     width=4*self.s, fill=colors[i % len(colors)],
+                                     capstyle="round", tags="confetti")
+            self._animation = self.after(20, frame)
 
         frame()
